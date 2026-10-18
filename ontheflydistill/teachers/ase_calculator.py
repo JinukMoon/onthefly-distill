@@ -14,6 +14,7 @@ at an import-path callable ``"module:function"`` that returns a Calculator, e.g.
 
 import importlib
 
+from ..frozen import frozen_mask, label_forces
 from .base import BaseTeacher
 
 
@@ -61,11 +62,13 @@ class ASECalculatorTeacher(BaseTeacher):
                 # LAMMPS 'p p f' dumps come in mixed-PBC; many calculators reject
                 # mixed PBC, so force [T, T, T] before labeling.
                 atoms.pbc = True
+            frozen = frozen_mask(atoms)
             atoms.calc = self.calc
             e = atoms.get_potential_energy()
-            f = atoms.get_forces()
+            f = label_forces(atoms)   # a FixAtoms frame would otherwise get zero force labels
             atoms.calc = None
             atoms.info["energy"] = float(e)
             atoms.arrays["forces"] = f
+            atoms.arrays["frozen"] = frozen
             labeled.append(atoms)
         return labeled

@@ -25,6 +25,8 @@ from torch.utils.data import Dataset, DataLoader, random_split
 from ase.io import read, write
 from ase.neighborlist import neighbor_list as ase_nl
 
+from ontheflydistill.frozen import frozen_mask, label_forces
+
 # ============================================================
 # Fixed paths / constants (shared across systems)
 # ============================================================
@@ -35,6 +37,9 @@ def _resolve_lmp_bin():
     return _lmp_bin()
 
 FMAX_FILTER = 50.0      # teacher data expected clean; keep loose safety filter
+# 2: entries carry a `frozen` mask and the teacher's real forces on frozen atoms
+# (version 1 caches were built with FixAtoms' zero forces and are rebuilt).
+CACHE_VERSION = 2
 VAL_SPLIT = 0.1
 SEED = 42
 BATCH_SIZE = 32
@@ -68,6 +73,11 @@ def build_cache(xyz_path, cache_path, structure_data_path, r_max=6.0, specorder=
     Also writes first frame as LAMMPS data file (structure.data) for MD test.
     `specorder` (list of element symbols) must match the element_order used in
     the LAMMPS pair_coeff line, so atom type 1..N are assigned consistently.
+
+    Forces are read without applying constraints and each entry carries the
+    frame's `frozen` mask (ontheflydistill.frozen): frozen atoms keep their
+    real labels but are out of the force loss, the force MAE and the Fmax
+    filter.
     """
     print(f"Reading {xyz_path} ...", flush=True)
     t0 = time.time()
@@ -85,8 +95,9 @@ def build_cache(xyz_path, cache_path, structure_data_path, r_max=6.0, specorder=
     fmax_seen = []
     for i, atoms in enumerate(frames):
         try:
-            f = atoms.get_forces()
-            fmax = float(np.abs(f).max())
+            f = label_forces(atoms)
+            frozen = frozen_mask(atoms)
+            fmax = float(np.abs(f[~frozen]).max()) if (~frozen).any() else 0.0
             fmax_seen.append(fmax)
             if fmax > FMAX_FILTER:
                 n_skip += 1
@@ -99,6 +110,7 @@ def build_cache(xyz_path, cache_path, structure_data_path, r_max=6.0, specorder=
                 "species":          torch.tensor(atoms.get_atomic_numbers(), dtype=torch.long),
                 "energy":           torch.tensor(e, dtype=torch.float32),
                 "forces":           torch.tensor(f, dtype=torch.float32),
+                "frozen":           torch.tensor(frozen, dtype=torch.bool),
                 "neighbor_indices": torch.tensor(np.stack([idx_i, idx_j], axis=1), dtype=torch.long),
                 "neighbor_shifts":  torch.tensor(shifts, dtype=torch.float32),
                 "n_atoms":          torch.tensor(len(atoms), dtype=torch.long),
@@ -108,6 +120,7 @@ def build_cache(xyz_path, cache_path, structure_data_path, r_max=6.0, specorder=
 
     torch.save(cache, cache_path)
     stats = {
+        "cache_version": CACHE_VERSION,
         "n_total": len(frames),
         "n_kept": len(cache),
         "n_dropped_fmax": n_skip,
@@ -115,6 +128,8 @@ def build_cache(xyz_path, cache_path, structure_data_path, r_max=6.0, specorder=
         "fmax_median": float(np.median(fmax_seen)) if fmax_seen else 0.0,
         "fmax_p95": float(np.percentile(fmax_seen, 95)) if fmax_seen else 0.0,
         "fmax_max": float(np.max(fmax_seen)) if fmax_seen else 0.0,
+        "n_frozen_atoms": sorted({int(d["frozen"].sum()) for d in cache}),
+        "force_scope": "mobile atoms (frozen atoms labelled, not trained on or scored)",
     }
     with open(cache_path + ".stats.json", "w") as fp:
         json.dump(stats, fp, indent=2)
@@ -136,7 +151,7 @@ class CachedDataset(Dataset):
 
 
 def collate_fn(batch):
-    out = {k: [] for k in ["positions", "species", "energy", "forces",
+    out = {k: [] for k in ["positions", "species", "energy", "forces", "frozen",
                            "neighbor_indices", "neighbor_shifts", "n_atoms", "batch_idx"]}
     offset = 0
     for i, d in enumerate(batch):
@@ -145,6 +160,7 @@ def collate_fn(batch):
         out["species"].append(d["species"])
         out["energy"].append(d["energy"])
         out["forces"].append(d["forces"])
+        out["frozen"].append(d.get("frozen", torch.zeros(n, dtype=torch.bool)))
         out["neighbor_indices"].append(d["neighbor_indices"].clone() + offset)
         cart_shifts = d["neighbor_shifts"] @ d["cell"]
         out["neighbor_shifts"].append(cart_shifts)
@@ -344,13 +360,17 @@ def compute_loss(model, batch, ew, fw, device):
     bidx = batch["batch_idx"].to(device)
     tgt_e = batch["energy"].to(device)
     tgt_f = batch["forces"].to(device)
+    mobile = ~batch["frozen"].to(device)
     na = batch["n_atoms"].to(device)
     cell_eye = torch.eye(3, device=device, dtype=pos.dtype)
     out = model(pos, cell_eye, sp, ni, ns, compute_forces=True)
     pred_e = torch.zeros(len(na), device=device)
     pred_e.scatter_add_(0, bidx, out["atomic_energies"])
     nf = na.float()
-    return ew * ((pred_e / nf - tgt_e / nf) ** 2).mean() + fw * ((out["forces"] - tgt_f) ** 2).mean()
+    # frozen atoms never move in MD: their forces are not trained on
+    df = (out["forces"] - tgt_f)[mobile]
+    f_term = (df ** 2).mean() if df.numel() else out["forces"].sum() * 0.0
+    return ew * ((pred_e / nf - tgt_e / nf) ** 2).mean() + fw * f_term
 
 
 def validate(model, loader, device):
@@ -372,9 +392,10 @@ def validate(model, loader, device):
             pred_e.scatter_add_(0, bidx, out["atomic_energies"])
             nf = na.float()
             total_e_ae += (pred_e / nf - batch["energy"].to(device) / nf).abs().sum().item()
-            total_f_ae += (out["forces"] - batch["forces"].to(device)).abs().sum().item()
+            mobile = ~batch["frozen"].to(device)   # the force MAE is over mobile atoms
+            total_f_ae += (out["forces"] - batch["forces"].to(device))[mobile].abs().sum().item()
             n_frames += len(na)
-            n_fcomp += batch["forces"].numel()
+            n_fcomp += int(mobile.sum().item()) * 3
     model.train()
     return total_e_ae / max(n_frames, 1) * 1000, total_f_ae / max(n_fcomp, 1) * 1000
 

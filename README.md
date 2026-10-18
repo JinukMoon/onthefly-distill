@@ -60,6 +60,7 @@ onthefly-distill/
 │   ├── __init__.py
 │   ├── common.py                  # NN-MTP model + training + .bin export
 │   ├── config.py                  # config.yaml + env resolution
+│   ├── frozen.py                  # frozen (FixAtoms) atom mask + unconstrained force labels
 │   ├── train_student.py           # build cache + train + export model.bin
 │   ├── student_md_lammps.py       # student LAMMPS MD + pre-crash detection
 │   ├── rattle_augment.py          # geometry augmentation
@@ -80,6 +81,8 @@ onthefly-distill/
 │   ├── al_loop_remote.sh          # AL loop, remote teacher (OPTIONAL)
 │   └── remote/
 │       └── label_slurm.sh.example # remote SLURM labeling template
+│
+├── tests/                         # CPU tests (ase + torch, EMT teacher): python -m pytest tests/
 │
 ├── lammps/
 │   ├── src/pair_nnmtp*.{cpp,h}    # the NN-MTP pair style (v1 + v2)
@@ -161,7 +164,7 @@ All keys live in `config.yaml` (see `config.example.yaml`). The loop reads
 | `system.species` | Atomic numbers of the species (max 4). |
 | `system.specorder` | Element order; MUST match the `pair_coeff` line. |
 | `system.masses` | Masses (g/mol) aligned to `specorder`. |
-| `system.fixed_bottom_n` | Frozen bottom-slab atoms (0 to disable). |
+| `system.fixed_bottom_n` | Frozen bottom-slab atoms (0 to disable); a FixAtoms constraint in `init_structure` takes precedence. |
 | `system.force_pbc` | Force `atoms.pbc=True` before labeling (mixed-PBC slab dumps). |
 | `teacher.type` | `ase_calculator` \| `uma` \| `extxyz`. |
 | `teacher.calculator` | `ase_calculator`: `"module:function"` returning a Calculator. |
@@ -176,6 +179,19 @@ All keys live in `config.yaml` (see `config.example.yaml`). The loop reads
 | `al_loop.seed`, `al_loop.omp_threads` | MD seed; OpenMP threads. |
 | `remote.*` | OPTIONAL remote-teacher path (`enabled`, `host`, `base`, SLURM partition/gres). |
 
+`scripts/teacher_md.py` also reads `$TEACHER_SEED`, `$TEACHER_TEMP`, `$TEACHER_DT_FS`,
+`$TEACHER_FRICTION`, `$TEACHER_STEPS`, `$TEACHER_SAVE_EVERY`, and `$TEACHER_STRUCTURE` (a VASP
+file used instead of `system.init_structure` for that run, e.g. to seed the pool from several
+structures).
+
+**Frozen atoms.** Atoms under FixAtoms never move in the teacher or the student MD. They are
+labelled with the teacher's real forces (`get_forces(apply_constraint=False)`; ASE's default
+`get_forces()` would return zero for them) and carried in each frame as a boolean per-atom
+`frozen` array, then left out of the force loss, the force MAE and the Fmax filter. Frames
+are marked by the teacher MD, by the labeller (from a FixAtoms constraint, a `frozen` array or
+an extxyz `move_mask`) and, for pre-crash frames, from the student MD's frozen ids. Caches built
+before this (with zero labels) are rebuilt.
+
 ## 9. Limitations
 
 - **Max 4 species.** `pair_nnmtp.h` declares `int species_Z[4]`; the pair style
@@ -184,8 +200,8 @@ All keys live in `config.yaml` (see `config.example.yaml`). The loop reads
   style is provided.
 - **extxyz teacher = one-shot.** A pre-labeled dataset has no calculator, so the
   AL loop is disabled (static distillation only).
-- **No CI / runtime verification.** This package is assembled statically; it ships
-  no test suite or end-to-end verification run.
+- **No CI / end-to-end verification.** `tests/` holds CPU unit tests of the labelling
+  and training paths only; there is no CI and no end-to-end verification run here.
 
 ## 10. License
 

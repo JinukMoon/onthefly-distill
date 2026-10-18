@@ -18,7 +18,8 @@ Usage:
 import sys, argparse
 import numpy as np
 from ase.io import read, write
-from ase.constraints import FixAtoms
+
+from ontheflydistill.frozen import frozen_mask
 
 
 def main():
@@ -43,12 +44,9 @@ def main():
     rng = np.random.default_rng(args.seed)
     out = []
     for fi, base in enumerate(frames):
-        # identify fixed (bottom-Pt) indices to keep UNrattled (spec requirement)
-        fixed_idx = []
-        for c in base.constraints:
-            if isinstance(c, FixAtoms):
-                fixed_idx = list(c.get_indices())
-                break
+        # identify fixed (bottom-Pt) indices to keep UNrattled (spec requirement);
+        # the `frozen` array survives extxyz where a FixAtoms constraint may not
+        fixed_idx = np.flatnonzero(frozen_mask(base)).tolist()
         for sd in stdevs:
             for k in range(args.per_frame):
                 a = base.copy()

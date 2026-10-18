@@ -164,12 +164,17 @@ write_data      {os.path.join(run_dir, 'md.data')}
     # ---- failure detection on the dump (close-contact AND blow-up/crash) ----
     extract_pre_crash(dump_file, run_dir, total_ps_run=total_ps,
                       returncode=r.returncode, frame_spacing_ps=dump_every * dt,
-                      log_file=log_file)
+                      log_file=log_file, fixed=fixed)
     print("[student MD] DRIVER_FINISHED", flush=True)
 
 
 def extract_pre_crash(dump_file, run_dir, total_ps_run, returncode=0,
-                      frame_spacing_ps=0.1, log_file=None):
+                      frame_spacing_ps=0.1, log_file=None, fixed=None):
+    """`fixed`: the frozen atom indices of the run (default: from the init
+    structure). The kept frames carry them as a boolean `frozen` array, since
+    a LAMMPS dump has no constraints and the teacher labels them afterwards."""
+    if fixed is None:
+        fixed = get_fixed_indices(read(STRUCT, format="vasp"))
     out_xyz = os.path.join(run_dir, "pre_crash.xyz")
     fail_json = os.path.join(run_dir, "failure.json")
     if not os.path.exists(dump_file):
@@ -252,6 +257,9 @@ def extract_pre_crash(dump_file, run_dir, total_ps_run, returncode=0,
     clean = []
     for at in kept:
         a2 = at.copy()
+        frozen = np.zeros(len(a2), dtype=bool)
+        frozen[list(fixed)] = True
+        a2.arrays["frozen"] = frozen
         clean.append(a2)
     write(out_xyz, clean, format="extxyz")
     info["n_kept"] = len(clean)

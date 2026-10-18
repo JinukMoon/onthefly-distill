@@ -9,7 +9,13 @@ the model+task come from the single ``teacher:`` config block, so the teacher
 trajectory and the later labels live on the SAME potential-energy surface.
 
 The bottom-slab FixAtoms constraint (``system.fixed_bottom_n`` atoms) is kept
-throughout MD when the init structure does not already carry one.
+throughout MD when the init structure does not already carry one. Saved frames
+carry the teacher's real forces on the frozen atoms too (not the zeros ASE's
+constrained ``get_forces()`` returns) and a boolean per-atom ``frozen`` array;
+the trainer leaves frozen atoms out of the force loss (``ontheflydistill.frozen``).
+
+``$TEACHER_STRUCTURE`` (a VASP file) replaces ``system.init_structure`` for this
+run, so one config can seed a pool from several structures.
 
 Usage:
   python scripts/teacher_md.py <out.extxyz> [n_steps] [save_every]
@@ -23,12 +29,14 @@ from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
 from ase.constraints import FixAtoms
 
 from ontheflydistill import config as _cfg
+from ontheflydistill.frozen import frozen_mask, label_forces
 from ontheflydistill.teachers import get_teacher
 
 CFG = _cfg.load()
-STRUCT = os.path.abspath(_cfg.get("system", "init_structure",
-                                  default="examples/ptwater_acid/ptwater_acid_init_clean.vasp",
-                                  cfg=CFG))
+STRUCT = os.path.abspath(os.environ.get("TEACHER_STRUCTURE")
+                         or _cfg.get("system", "init_structure",
+                                     default="examples/ptwater_acid/ptwater_acid_init_clean.vasp",
+                                     cfg=CFG))
 FIXED_BOTTOM_N = int(_cfg.get("system", "fixed_bottom_n", default=32, cfg=CFG))
 SPECORDER = list(_cfg.get("system", "specorder", default=["H", "O", "Pt"], cfg=CFG))
 
@@ -84,10 +92,11 @@ def main():
 
     def save_frame():
         e = float(atoms.get_potential_energy())
-        f = atoms.get_forces()
+        f = label_forces(atoms)   # real forces on frozen atoms too, not FixAtoms' zeros
         snap = atoms.copy()
         snap.info["energy"] = e
         snap.arrays["forces"] = f
+        snap.arrays["frozen"] = frozen_mask(atoms)
         write(OUT_XYZ, snap, format="extxyz", append=True)
         saved["n"] += 1
         ekin = atoms.get_kinetic_energy()

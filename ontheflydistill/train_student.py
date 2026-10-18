@@ -16,7 +16,7 @@ Usage:
   -> writes <out_prefix>.pt, <out_prefix>.bin, <out_prefix>.cache.pt,
      <out_prefix>.structure.data  (all in this directory)
 """
-import os, sys, time, copy
+import os, sys, time, copy, json
 import torch
 import numpy as np
 
@@ -63,6 +63,16 @@ SELECT_E_SCALE = float(os.environ.get("STUDENT_SELECT_E_SCALE", str(_student.get
 SELECT_F_SCALE = float(os.environ.get("STUDENT_SELECT_F_SCALE", str(_student.get("select_force_scale", 10.0))))   # meV/A
 
 
+def _cache_version(cache_path):
+    """The cache_version build_cache recorded next to a cache (1 when absent:
+    built before frozen masks, with FixAtoms' zero forces -- rebuilt)."""
+    try:
+        with open(cache_path + ".stats.json") as fp:
+            return int(json.load(fp).get("cache_version", 1))
+    except (OSError, ValueError):
+        return 1
+
+
 def train(xyz_path, out_prefix):
     cache_path = out_prefix + ".cache.pt"
     struct_data = out_prefix + ".structure.data"
@@ -85,7 +95,8 @@ def train(xyz_path, out_prefix):
     # for ~25 min with zero benefit. Build it ONCE into a SHARED path (base.cache.pt next to
     # the dataset) and reuse; rebuild only when dataset.extxyz is newer than the cache.
     _base_cache = os.path.join(_wdir, "base.cache.pt")
-    if os.path.exists(_base_cache) and os.path.getmtime(_base_cache) >= os.path.getmtime(xyz_path):
+    if (os.path.exists(_base_cache) and os.path.getmtime(_base_cache) >= os.path.getmtime(xyz_path)
+            and _cache_version(_base_cache) == common.CACHE_VERSION):
         print(f"base cache REUSE: {_base_cache} (>= mtime of {os.path.basename(xyz_path)})", flush=True)
     else:
         stats = common.build_cache(xyz_path, _base_cache, struct_data,
