@@ -190,6 +190,24 @@ def get_dataloaders(cache_path):
 # ============================================================
 # NN-MTP v1 model (identical to autoablation)
 # ============================================================
+# The nu=2 invariant of the rank-2 moment M2[mu] = sum_j f_mu(r_ij) u_ij u_ij^T.
+#   "trace":     tr(M2) -- the original definition. u_ij is a unit vector, so
+#                tr(M2) == M0 identically: a duplicate feature, no new information.
+#   "frobenius": ||M2||_F^2 = sum_ab M2[a,b]^2 -- what the trainer uses now.
+# A model_config without "nu2_form" (a checkpoint from before the fix) is
+# "trace", and export_v1 writes the two under different magics (NNMTP1 /
+# NNMTPF) so a LAMMPS build reads each with its own definition and a build
+# that predates the fix refuses an NNMTPF file instead of misreading it.
+NU2_FORMS = ("trace", "frobenius")
+NU2_FORM_LEGACY = "trace"
+EXPORT_MAGIC = {"trace": b"NNMTP1", "frobenius": b"NNMTPF"}
+
+
+def _check_nu2_form(nu2_form):
+    if nu2_form not in NU2_FORMS:
+        raise ValueError(f"nu2_form={nu2_form!r}: expected one of {NU2_FORMS}")
+    return nu2_form
+
 class ChebyshevRadialBasis(nn.Module):
     def __init__(self, n_basis=8, r_max=6.0):
         super().__init__()
@@ -228,8 +246,10 @@ class ZBLRepulsion(nn.Module):
 
 
 class MTPDescriptor(nn.Module):
-    def __init__(self, species_list, n_radial_basis=12, n_radial_funcs=8, r_max=6.0, nu_max=2):
+    def __init__(self, species_list, n_radial_basis=12, n_radial_funcs=8, r_max=6.0, nu_max=2,
+                 nu2_form=NU2_FORM_LEGACY):
         super().__init__()
+        self.nu2_form = _check_nu2_form(nu2_form)
         self.species_list = species_list
         self.n_species = len(species_list)
         self.n_radial_basis = n_radial_basis
@@ -293,21 +313,25 @@ class MTPDescriptor(nn.Module):
             idx_i_exp_33 = idx_i.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).expand_as(f_outer)
             M2 = torch.zeros(n_atoms, n_mu, 3, 3, device=positions.device, dtype=positions.dtype)
             M2 = M2.scatter_add(0, idx_i_exp_33, f_outer)
-            descriptors.append(M2[:, :, 0, 0] + M2[:, :, 1, 1] + M2[:, :, 2, 2])
+            if self.nu2_form == "frobenius":
+                descriptors.append((M2 ** 2).sum(dim=(-2, -1)))
+            else:   # legacy: tr(M2) == M0 (see NU2_FORMS)
+                descriptors.append(M2[:, :, 0, 0] + M2[:, :, 1, 1] + M2[:, :, 2, 2])
         return torch.cat(descriptors, dim=-1)
 
 
 class NNMTP(nn.Module):
     def __init__(self, species_list, n_radial_basis, n_radial_funcs, r_max,
                  hidden_dims, embed_dim=16, activation="silu", zbl=True, nu_max=2,
-                 zbl_r_inner=0.5, zbl_r_outer=2.0):
+                 zbl_r_inner=0.5, zbl_r_outer=2.0, nu2_form=NU2_FORM_LEGACY):
         super().__init__()
         self.species_list = species_list
         self.n_species = len(species_list)
         self.r_max = r_max
         self.use_zbl = zbl
+        self.nu2_form = _check_nu2_form(nu2_form)
         self.descriptor = MTPDescriptor(species_list, n_radial_basis, n_radial_funcs,
-                                        r_max, nu_max=nu_max)
+                                        r_max, nu_max=nu_max, nu2_form=nu2_form)
         self.species_embedding = nn.Embedding(self.n_species, embed_dim)
         act_fn = {"silu": nn.SiLU, "relu": nn.ReLU, "gelu": nn.GELU}[activation]
         input_dim = self.descriptor.descriptor_dim + embed_dim
@@ -404,7 +428,12 @@ def validate(model, loader, device):
 # v1 binary export (NNMTP1)
 # ============================================================
 def export_v1(model, config, out_path):
+    """Write the LAMMPS pair_style nnmtp binary. The magic names the nu=2
+    definition (EXPORT_MAGIC): NNMTP1 = trace (legacy), NNMTPF = Frobenius."""
     model.eval()
+    nu2_form = _check_nu2_form(getattr(model, "nu2_form", NU2_FORM_LEGACY))
+    if config.get("nu2_form", NU2_FORM_LEGACY) != nu2_form:
+        raise ValueError(f"config nu2_form {config.get('nu2_form', NU2_FORM_LEGACY)!r} != model's {nu2_form!r}")
     n_species = len(config['species_list'])
     n_radial_basis = config['n_radial_basis']
     n_radial_funcs = config['n_radial_funcs']
@@ -420,7 +449,7 @@ def export_v1(model, config, out_path):
     if nu_max >= 2:
         desc_dim += n_mu
     with open(out_path, 'wb') as f:
-        f.write(b'NNMTP1')
+        f.write(EXPORT_MAGIC[nu2_form])
         f.write(struct.pack('i', n_species))
         # Write species_list atomic numbers (new in this fork) so LAMMPS
         # pair_nnmtp can look up element names generically.
@@ -461,7 +490,8 @@ def export_v1(model, config, out_path):
         f.write(struct.pack('i', len(mlp_params)))
         for p in mlp_params:
             write_vec(p)
-    print(f"  Exported v1: {out_path} ({os.path.getsize(out_path)/1024:.1f} KB), desc_dim={desc_dim}")
+    print(f"  Exported v1: {out_path} ({os.path.getsize(out_path)/1024:.1f} KB), desc_dim={desc_dim}, "
+          f"nu2={nu2_form} ({EXPORT_MAGIC[nu2_form].decode()})")
 
 
 # ============================================================

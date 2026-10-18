@@ -29,6 +29,7 @@ PairNNMTP::PairNNMTP(LAMMPS *lmp) : Pair(lmp)
   descriptor_dim = 0; embed_dim = 0; r_min = 0.0; r_max = 0.0;
   single_enable = 0; restartinfo = 0; manybody_flag = 1;
   use_zbl = true; zbl_r_inner = 0.5; zbl_r_outer = 2.0;
+  nu2_form = 0;
   for (int i = 0; i < 4; i++) species_Z[i] = 0;  // populated by load_model
 }
 
@@ -130,9 +131,14 @@ void PairNNMTP::load_model(const std::string &filename)
   if (!file.is_open())
     error->all(FLERR, ("Cannot open: " + filename).c_str());
 
+  // The magic names the nu=2 invariant the model was trained with:
+  // NNMTP1 = tr(M2) (legacy), NNMTPF = ||M2||_F^2. A build older than the
+  // Frobenius form refuses an NNMTPF file here rather than misreading it.
   char magic[6]; file.read(magic, 6);
-  if (std::string(magic, 6) != "NNMTP1")
-    error->all(FLERR, "Invalid model file");
+  std::string magic_s(magic, 6);
+  if (magic_s == "NNMTP1") nu2_form = 0;
+  else if (magic_s == "NNMTPF") nu2_form = 1;
+  else error->all(FLERR, "Invalid model file (expected magic NNMTP1 or NNMTPF)");
 
   file.read((char *)&n_species, sizeof(int));
   if (n_species > 4)
@@ -183,7 +189,8 @@ void PairNNMTP::load_model(const std::string &filename)
   file.close();
 
   if (comm->me == 0) {
-    printf("NN-MTP C++ loaded: %d species, desc=%d, MLP:", n_species, descriptor_dim);
+    printf("NN-MTP C++ loaded: %d species, desc=%d, nu2=%s, MLP:", n_species, descriptor_dim,
+           nu2_form ? "frobenius" : "trace");
     for (int i = 0; i <= n_mlp_layers; i++) printf(" %d", mlp_dims[i]);
     printf("\n");
   }
@@ -313,8 +320,13 @@ void PairNNMTP::compute_descriptors(int i, int itype,
     for (int mu2=mu1+1; mu2<n_mu; mu2++) {
       double dot=0; for(int d=0;d<3;d++) dot+=M1[mu1*3+d]*M1[mu2*3+d]; desc[idx++]=dot;
     }
-  for (int mu=0; mu<n_mu; mu++)
-    desc[idx++] = M2[mu*9+0]+M2[mu*9+4]+M2[mu*9+8];
+  for (int mu=0; mu<n_mu; mu++) {
+    if (nu2_form) {
+      double sq = 0; for (int k=0;k<9;k++) sq += M2[mu*9+k]*M2[mu*9+k]; desc[idx++] = sq;
+    } else {
+      desc[idx++] = M2[mu*9+0]+M2[mu*9+4]+M2[mu*9+8];
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -537,8 +549,13 @@ void PairNNMTP::compute(int eflag, int vflag)
       for(int mu2=mu1+1;mu2<n_mu;mu2++) {
         double dot=0; for(int d=0;d<3;d++) dot+=M1[mu1*3+d]*M1[mu2*3+d]; desc[idx++]=dot;
       }
-    for (int mu=0;mu<n_mu;mu++)
-      desc[idx++] = M2[mu*9+0]+M2[mu*9+4]+M2[mu*9+8];
+    for (int mu=0;mu<n_mu;mu++) {
+      if (nu2_form) {
+        double sq=0; for(int k=0;k<9;k++) sq+=M2[mu*9+k]*M2[mu*9+k]; desc[idx++]=sq;
+      } else {
+        desc[idx++] = M2[mu*9+0]+M2[mu*9+4]+M2[mu*9+8];
+      }
+    }
 
     // Build full input
     for (int d=0; d<descriptor_dim; d++) full_input[d] = desc[d];
@@ -652,7 +669,7 @@ void PairNNMTP::compute(int eflag, int vflag)
         }
       }
 
-      // --- dD(nu=2, Tr(M2))/dr_j ---
+      // --- dD(nu=2)/dr_j: Tr(M2) (NNMTP1) or ||M2||_F^2 (NNMTPF) ---
       int trace_base = 2*n_mu + n_mu*(n_mu-1)/2;
       for (int mu = 0; mu < n_mu; mu++) {
         double fm = nd.f_mu[mu];
@@ -662,6 +679,24 @@ void PairNNMTP::compute(int eflag, int vflag)
 
         int d_idx = trace_base + mu;
         double dE_dTr = dE_dD[d_idx];
+
+        if (nu2_form) {
+          // ||M2[mu]||_F^2 = sum_ab M2[a,b]^2, M2 symmetric, j adds f_mu u_a u_b:
+          // d/dr_j[dim] = 2 sum_ab M2[a,b] d(f_mu u_a u_b)/dr_j[dim]
+          //             = 2 (dfm u_dim q + 2 fm (Mu_dim - u_dim q) / r),
+          // with Mu = M2[mu] u and q = u . M2[mu] u.
+          double Mu[3];
+          for (int a = 0; a < 3; a++)
+            Mu[a] = M2[mu*9+a*3+0]*u[0] + M2[mu*9+a*3+1]*u[1] + M2[mu*9+a*3+2]*u[2];
+          double q = u[0]*Mu[0] + u[1]*Mu[1] + u[2]*Mu[2];
+          for (int dim = 0; dim < 3; dim++) {
+            double grad_dim = 2.0*(dfm*u[dim]*q + 2.0*fm*(Mu[dim] - u[dim]*q)*ri_val);
+            if (dim==0) fx_j += dE_dTr * grad_dim;
+            if (dim==1) fy_j += dE_dTr * grad_dim;
+            if (dim==2) fz_j += dE_dTr * grad_dim;
+          }
+          continue;
+        }
 
         // Tr(M2[mu]) = sum_a M2[mu,a,a] = sum_j f_mu * u_a^2
         // d(Tr)/dr_j[dim] = sum_a d(f_mu*u_a^2)/dr_j[dim]

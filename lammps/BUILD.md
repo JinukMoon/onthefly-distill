@@ -2,9 +2,21 @@
 
 The `pair_nnmtp` pair style is **pure C++ — no LibTorch, no Python**. It compiles
 in a stock LAMMPS with no extra packages. At runtime it reads the student model
-from the `.bin` file that `ontheflydistill.common.export_v1` writes (magic
-`NNMTP1`); that binary format is the contract between the Python exporter and this
-C++ pair style.
+from the `.bin` file that `ontheflydistill.common.export_v1` writes; that binary
+format is the contract between the Python exporter and this C++ pair style.
+
+The magic names the nu=2 descriptor the model was trained with:
+
+| magic | nu=2 invariant of `M2[mu] = sum_j f_mu u u^T` | written by |
+|---|---|---|
+| `NNMTPF` | squared Frobenius norm `sum_ab M2[a,b]^2` | the trainer (current) |
+| `NNMTP1` | trace `tr(M2)` -- equal to `M0`, since `u` is a unit vector | models trained before the Frobenius form |
+
+This pair style reads both, each with its own definition. A LAMMPS built from
+older sources reads only `NNMTP1` and refuses an `NNMTPF` file ("Invalid model
+file"), so **rebuild LAMMPS (steps 2-3) after updating this repository**.
+`tests/test_lammps_parity.py` checks the build against the PyTorch model
+(`LMP_BIN=<lmp> python -m pytest tests/test_lammps_parity.py`).
 
 ## Recommended path (no vendored LAMMPS tree)
 

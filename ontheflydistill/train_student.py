@@ -48,6 +48,8 @@ CONFIG = {
     "zbl_r_inner":    _student.get("zbl_r_inner", 0.5),
     "zbl_r_outer":    _student.get("zbl_r_outer", 3.0),
     "nu_max":         _student.get("nu_max", 2),
+    # ||M2||_F^2, not tr(M2) (== M0, a duplicate feature); see common.NU2_FORMS
+    "nu2_form":       "frobenius",
 }
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"

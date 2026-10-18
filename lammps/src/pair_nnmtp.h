@@ -52,6 +52,9 @@ class PairNNMTP : public Pair {
   bool use_zbl;
   double zbl_r_inner, zbl_r_outer;
   int species_Z[4];  // atomic numbers for Li, P, S, Cl
+  // nu=2 invariant of M2[mu]: 0 = tr(M2) (magic NNMTP1, legacy; equals M0),
+  // 1 = ||M2||_F^2 (magic NNMTPF). Set by load_model from the file's magic.
+  int nu2_form;
 
   void load_model(const std::string &filename);
   void chebyshev_basis(double r, double *basis, int n);

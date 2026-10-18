@@ -192,6 +192,13 @@ are marked by the teacher MD, by the labeller (from a FixAtoms constraint, a `fr
 an extxyz `move_mask`) and, for pre-crash frames, from the student MD's frozen ids. Caches built
 before this (with zero labels) are rebuilt.
 
+**Descriptor (nu=2).** The nu=2 feature is the squared Frobenius norm of the rank-2 moment
+`M2[mu] = sum_j f_mu(r_ij) u_ij u_ij^T`. Models trained before used its trace, which equals the
+nu=0 moment `M0` (`u_ij` is a unit vector), i.e. a duplicate feature. A checkpoint without
+`model_config["nu2_form"]` is read as the trace form, and the `.bin` magic says which form a
+file carries (`NNMTPF` / `NNMTP1`, see `lammps/BUILD.md`), so old models keep their results;
+rebuild LAMMPS after updating, since an older build refuses `NNMTPF` files.
+
 ## 9. Limitations
 
 - **Max 4 species.** `pair_nnmtp.h` declares `int species_Z[4]`; the pair style
