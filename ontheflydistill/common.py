@@ -360,12 +360,17 @@ class NNMTP(nn.Module):
         desc = self.descriptor(positions, cell, species, neighbor_indices, neighbor_shifts)
         features = torch.cat([desc, self.species_embedding(sp_idx)], dim=-1)
         atomic_energies = self.mlp(features).squeeze(-1) + self.energy_shift[sp_idx]
-        energy = atomic_energies.sum()
         if self.use_zbl:
+            # each atom carries half of every ZBL pair it is in (the neighbour list holds
+            # both i->j and j->i), so atomic_energies sums to the same total energy LAMMPS
+            # computes. Before, atomic_energies left ZBL out: the energy the loss, validate()
+            # and the verifier scored was not the energy the potential deploys.
             idx_i, idx_j = neighbor_indices[:, 0], neighbor_indices[:, 1]
             rij = positions[idx_j] - positions[idx_i] + neighbor_shifts @ cell
             r = torch.norm(rij, dim=-1)
-            energy = energy + 0.5 * self.zbl(r, species[idx_i], species[idx_j]).sum()
+            pair = self.zbl(r, species[idx_i], species[idx_j])
+            atomic_energies = atomic_energies + 0.5 * torch.zeros_like(atomic_energies).index_add(0, idx_i, pair)
+        energy = atomic_energies.sum()
         result = {"energy": energy, "atomic_energies": atomic_energies}
         if compute_forces:
             result["forces"] = -torch.autograd.grad(
@@ -376,6 +381,69 @@ class NNMTP(nn.Module):
 # ============================================================
 # Training helpers
 # ============================================================
+def fit_energy_shift(model, frames):
+    """Set model.energy_shift (eV per atom, one per species) to the least-squares
+    fit of frame energy on per-species atom counts over `frames` (cache entries
+    with "species" and "energy"), before training. Without it the shift starts
+    at 0 while teacher energies sit at several eV per atom, and the force-weighted
+    loss (energy weight 1e-5) barely moves it: the student's absolute energy
+    stays off by the teacher's mean energy per atom.
+
+    numpy lstsq returns the minimum-norm solution, so collinear compositions
+    (a pool whose species counts are linearly dependent) and a single
+    composition (the mean energy per atom on every species) both fit the frame
+    energies as well as any shift can. Returns the fitted shift and the RMS
+    per-atom residual in eV/atom."""
+    species = list(model.species_list)
+    counts = np.zeros((len(frames), len(species)))
+    energy = np.zeros(len(frames))
+    for k, d in enumerate(frames):
+        z = d["species"].cpu().numpy()
+        for s_i, s in enumerate(species):
+            counts[k, s_i] = np.count_nonzero(z == s)
+        energy[k] = float(d["energy"])
+    shift, *_ = np.linalg.lstsq(counts, energy, rcond=None)
+    resid = (energy - counts @ shift) / counts.sum(axis=1)
+    with torch.no_grad():
+        model.energy_shift.copy_(torch.as_tensor(shift, dtype=model.energy_shift.dtype))
+    return shift, float(np.sqrt(np.mean(resid ** 2)))
+
+
+def refit_energy_shift(model, loader, device):
+    """Add to model.energy_shift the least-squares per-species correction of the
+    model's frame energies over `loader` (the training split). Forces do not
+    depend on the shift, so this changes only the energy offset: the loss weights
+    energy so little (1e-5 against 10 on forces) that, while the network learns
+    forces, its per-atom energy level drifts; a refit before each validation
+    keeps the absolute energy where the training frames put it. Minimum-norm
+    lstsq, as in fit_energy_shift. Returns the correction (eV/atom)."""
+    species = list(model.species_list)
+    rows, resid = [], []
+    was_training = model.training
+    model.eval()
+    with torch.no_grad():
+        for batch in loader:
+            sp = batch["species"].to(device)
+            bidx = batch["batch_idx"].to(device)
+            na = batch["n_atoms"]
+            out = model(batch["positions"].to(device), torch.eye(3, device=device), sp,
+                        batch["neighbor_indices"].to(device), batch["neighbor_shifts"].to(device),
+                        compute_forces=False)
+            pred_e = torch.zeros(len(na), device=device).scatter_add_(0, bidx, out["atomic_energies"])
+            counts = torch.zeros(len(na), len(species), device=device)
+            for s_i, z in enumerate(species):
+                counts[:, s_i].scatter_add_(0, bidx, (sp == z).float())
+            rows.append(counts.cpu().numpy())
+            resid.append((batch["energy"].to(device) - pred_e).cpu().numpy())
+    if was_training:
+        model.train()
+    delta, *_ = np.linalg.lstsq(np.concatenate(rows), np.concatenate(resid), rcond=None)
+    with torch.no_grad():
+        model.energy_shift.add_(torch.as_tensor(delta, dtype=model.energy_shift.dtype,
+                                                device=model.energy_shift.device))
+    return delta
+
+
 def compute_loss(model, batch, ew, fw, device):
     pos = batch["positions"].to(device)
     sp = batch["species"].to(device)

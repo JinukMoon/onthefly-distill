@@ -54,12 +54,12 @@ CONFIG = {
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 EP_TOTAL = int(os.environ.get("STUDENT_EPOCHS", str(_student.get("epochs", 300))))
-MIN_DELTA = float(os.environ.get("STUDENT_MIN_DELTA", "0.5"))   # meV/A; min F_MAE gain to reset early-stop patience
+MIN_DELTA = float(os.environ.get("STUDENT_MIN_DELTA", "0.5"))   # meV/A of force; the min score gain (as MIN_DELTA/F_SCALE) that resets early-stop patience
 
 # The kept model is the one with the lowest E_MAE/SELECT_E_SCALE + F_MAE/SELECT_F_SCALE on the
 # validation split, not the lowest F_MAE alone: training weights forces far above energies, so
 # the energy error swings by several x between force-equivalent checkpoints and a force-only
-# pick can keep one with a much worse energy. Early-stop patience still follows F_MAE.
+# pick can keep one with a much worse energy. Early-stop patience follows the same score.
 # SELECT_E_SCALE=inf restores the force-only pick.
 SELECT_E_SCALE = float(os.environ.get("STUDENT_SELECT_E_SCALE", str(_student.get("select_energy_scale", 1.0))))   # meV/atom
 SELECT_F_SCALE = float(os.environ.get("STUDENT_SELECT_F_SCALE", str(_student.get("select_force_scale", 10.0))))   # meV/A
@@ -144,6 +144,13 @@ def train(xyz_path, out_prefix):
     torch.manual_seed(42); np.random.seed(42)
     train_loader, val_loader = common.get_dataloaders(cache_path)
     model = common.NNMTP(**CONFIG).to(DEVICE)
+    # per-species energy reference from the training frames (warm start below overwrites it)
+    common.fit_energy_shift(model, train_loader.dataset)
+    # then the residual of the initial network (its random output and ZBL) on the same frames
+    _shift = (model.energy_shift.detach().cpu().numpy()
+              + common.refit_energy_shift(model, train_loader, DEVICE))
+    print("energy_shift fit (eV/atom): " + ", ".join(f"Z{z}={v:.4f}" for z, v in zip(model.species_list, _shift)),
+          flush=True)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Params: {n_params:,}, desc_dim={model.descriptor.descriptor_dim}, "
           f"zbl=(r_in={model.zbl.r_inner}, r_out={model.zbl.r_outer})", flush=True)
@@ -173,7 +180,7 @@ def train(xyz_path, out_prefix):
     patience_limit = (common.PATIENCE // 2) if warm else common.PATIENCE
     _lr = common.STAGE1_LR * (0.5 if warm else 1.0)
 
-    best_score, best_e, best_f, best_f_patience, best_state = float("inf"), None, None, float("inf"), None
+    best_score, best_e, best_f, best_score_patience, best_state = float("inf"), None, None, float("inf"), None
     t0 = time.time()
     opt = torch.optim.Adam(model.parameters(), lr=_lr)
     wu = int(ep_total * 0.2)
@@ -194,6 +201,7 @@ def train(xyz_path, out_prefix):
             opt.step()
         sch.step()
         if (ep + 1) % common.LOG_EVERY == 0 or ep == ep_total - 1:
+            common.refit_energy_shift(model, train_loader, DEVICE)   # energy offset only; forces unchanged
             e_mae, f_mae = common.validate(model, val_loader, DEVICE)
             tag = ""
             score = e_mae / SELECT_E_SCALE + f_mae / SELECT_F_SCALE
@@ -201,8 +209,10 @@ def train(xyz_path, out_prefix):
                 best_score, best_e, best_f = score, e_mae, f_mae
                 best_state = copy.deepcopy(model.state_dict())
                 tag = " (kept)"
-            if f_mae < best_f_patience - MIN_DELTA:      # reset patience only on SIGNIFICANT gain
-                best_f_patience = f_mae
+            # patience follows the same E/E_SCALE + F/F_SCALE score as the kept model, so an
+            # energy gain counts too; MIN_DELTA (meV/A of force) in score units
+            if score < best_score_patience - MIN_DELTA / SELECT_F_SCALE:   # reset only on SIGNIFICANT gain
+                best_score_patience = score
                 patience_counter = 0
                 tag += " *best*"
             else:
